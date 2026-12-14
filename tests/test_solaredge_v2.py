@@ -1,8 +1,9 @@
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta, UTC
 
 import pandas as pd
-from scripts.solaredge_v2 import bounds, hourly_rows, splice, METRICS
+from scripts.solaredge_v2 import bounds, hourly_rows, splice, METRICS, trim_token_history
 
 
 class SolarEdgeV2Tests(unittest.TestCase):
@@ -61,6 +62,40 @@ class SolarEdgeV2Tests(unittest.TestCase):
             hourly_rows(self.payload, self.start, self.end)
         self.assertEqual(len(hourly_rows(self.payload, self.start, self.end,
                                         {"productionEnergy": "fixture-meter"})), 8)
+
+    def test_configured_two_meter_production_is_summed_not_duplicated(self):
+        import copy
+        original = self.payload["meters"]["fixture-meter"]["productionEnergy"]
+        second = copy.deepcopy(original)
+        second["values"][0]["value"] = 7
+        self.payload["meters"]["second-meter"] = {"productionEnergy": second}
+        selected = {"productionEnergy": ["fixture-meter", "second-meter"]}
+        rows = hourly_rows(self.payload, self.start, self.end, selected)
+        self.assertEqual(len(rows), 8)
+        self.assertIn((self.start, "Production", 17), rows)
+        second["values"].pop()
+        with self.assertRaisesRegex(ValueError, "provided 1 of 2"):
+            hourly_rows(self.payload, self.start, self.end, selected)
+        del self.payload["meters"]["second-meter"]
+        with self.assertRaisesRegex(ValueError, "required meter series missing"):
+            hourly_rows(self.payload, self.start, self.end, selected)
+
+    def test_repeated_meter_mapping_cannot_double_count(self):
+        with self.assertRaisesRegex(ValueError, "Invalid SolarEdge meter mapping"):
+            hourly_rows(self.payload, self.start, self.end,
+                        {"productionEnergy": ["fixture-meter", "fixture-meter"]})
+
+    @patch("scripts.solaredge_v2.secret_args", return_value=("test-secret", "--project=fixture-project"))
+    @patch("scripts.solaredge_v2.gcloud")
+    def test_private_token_retention_keeps_two_latest(self, gcloud, _args):
+        import json
+        gcloud.return_value = json.dumps([
+            {"name": f"projects/1/secrets/test-secret/versions/{version}", "state": state}
+            for version, state in [(10, "ENABLED"), (8, "DISABLED"), (9, "ENABLED"), (3, "DESTROYED")]
+        ])
+        trim_token_history()
+        self.assertEqual(gcloud.call_count, 2)
+        self.assertEqual(gcloud.call_args.args[0][:2], ["destroy", "8"])
 
     def test_real_cutoff_and_three_day_lag(self):
         start, end = bounds(self.old, datetime(2026, 12, 14, 15, tzinfo=UTC))

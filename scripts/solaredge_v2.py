@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from shutil import which
 import time
 from zoneinfo import ZoneInfo
 
@@ -60,7 +61,7 @@ def secret_args():
 def gcloud(args, payload=None):
     try:
         proc = subprocess.run(
-            ["gcloud", "secrets", "versions", *args, "--quiet"],
+            [which("gcloud") or which("gcloud.cmd") or "gcloud", "secrets", "versions", *args, "--quiet"],
             input=payload, text=True, capture_output=True, check=False, timeout=90,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -75,6 +76,38 @@ def save_token_state(state):
     gcloud(["add", name, project, "--data-file=-"], json.dumps(state))
 
 
+def trim_token_history(keep=2):
+    """Bound the number of billable token versions before refreshing."""
+    name, project = secret_args()
+    versions = json.loads(gcloud(["list", name, project, "--format=json(name,state)"]))
+    active = []
+    for item in versions:
+        if item.get("state") in {"ENABLED", "DISABLED"}:
+            match = re.search(r"/secrets/" + re.escape(name) + r"/versions/([1-9][0-9]*)$", item.get("name", ""))
+            if not match:
+                raise RuntimeError("Private token version metadata failed validation")
+            active.append(int(match[1]))
+    for version in sorted(set(active), reverse=True)[keep:]:
+        gcloud(["destroy", str(version), project, "--secret=" + name])
+
+
+def meter_mapping(value):
+    if not isinstance(value, dict) or set(value) - set(METRICS):
+        raise ValueError("Invalid SolarEdge meter mapping")
+    out = {}
+    for metric, ids in value.items():
+        ids = [ids] if isinstance(ids, str) else ids
+        max_count = 2 if metric == "productionEnergy" else 1
+        if not isinstance(ids, list) or not 1 <= len(ids) <= max_count:
+            raise ValueError("Invalid SolarEdge meter mapping")
+        if any(not isinstance(serial, str) or not serial or len(serial) > 200 for serial in ids):
+            raise ValueError("Invalid SolarEdge meter mapping")
+        if len(set(ids)) != len(ids):
+            raise ValueError("Invalid SolarEdge meter mapping")
+        out[metric] = set(ids)
+    return out
+
+
 def refresh():
     name, project = secret_args()
     try:
@@ -85,8 +118,11 @@ def refresh():
     if not client_id or not secret or not state.get("refresh_token"):
         raise RuntimeError("SolarEdge V2 homeowner consent and app credentials are required")
     site_id = str(state.get("site_id", ""))
+    mapping = state.get("meter_mapping", {})
+    meter_mapping(mapping)
     if not re.fullmatch(r"[0-9]+", site_id):
         raise RuntimeError("Missing or invalid authorized SolarEdge site")
+    trim_token_history()
     tokens = call("POST", "/oauth2/token", json={
         "grant_type": "refresh_token", "client_id": client_id,
         "client_secret": secret, "refresh_token": state["refresh_token"],
@@ -94,44 +130,50 @@ def refresh():
     if not tokens.get("refresh_token") or not tokens.get("access_token"):
         raise RuntimeError("SolarEdge refresh response lacked new credentials")
     # Refresh tokens rotate. Save to the restricted store immediately, even if data fetch later fails.
-    save_token_state({"site_id": site_id, "refresh_token": tokens["refresh_token"]})
-    return site_id, tokens["access_token"]
+    save_token_state({"site_id": site_id, "refresh_token": tokens["refresh_token"], "meter_mapping": mapping})
+    return site_id, tokens["access_token"], mapping
 
 
 def hourly_rows(payload, start, end, selected=None):
     if payload.get("resolution") != "HOUR" or not isinstance(payload.get("meters"), dict):
         raise ValueError("SolarEdge response did not contain HOUR meter telemetry")
-    selected = selected or {}
+    selected = meter_mapping(selected or {})
     expected = {start + i * HOUR for i in range(int((end - start) / HOUR))}
     rows = []
     for metric, kind in METRICS.items():
-        found = [
-            (serial, reading[metric]) for serial, reading in payload["meters"].items()
+        required = selected.get(metric)
+        found = {
+            serial: reading[metric] for serial, reading in payload["meters"].items()
             if metric in reading and reading[metric].get("values")
-            and (metric not in selected or serial == selected[metric])
-        ]
-        if len(found) != 1:
+            and (required is None or serial in required)
+        }
+        if required is not None and set(found) != required:
+            raise ValueError(f"SolarEdge required meter series missing for {metric}; cache not replaced")
+        if required is None and len(found) != 1:
             raise ValueError(f"SolarEdge must provide exactly one {metric} series; check its meter mapping")
-        _, readings = found[0]
-        if readings.get("unit", "").upper() != "WH":
-            raise ValueError(f"SolarEdge {metric} was not in watt-hours")
-        by_hour = {}
-        for pt in readings["values"]:
-            dt = datetime.fromisoformat(pt["timestamp"].replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                raise ValueError("SolarEdge returned a timestamp without a time zone")
-            dt = dt.astimezone(UTC)
-            if not start <= dt < end:
-                continue
-            if dt not in expected or dt in by_hour:
-                raise ValueError(f"SolarEdge returned repeated or unaligned hours in {metric}")
-            value = pt.get("value")
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-                raise ValueError(f"SolarEdge returned an invalid or missing watt-hour value in {metric}")
-            by_hour[dt] = value
-        if set(by_hour) != expected:
-            raise ValueError(f"SolarEdge provided {len(by_hour)} of {len(expected)} hours in {metric}; cache not replaced")
-        rows.extend((dt, kind, value) for dt, value in by_hour.items())
+        totals = {dt: 0 for dt in expected}
+        for readings in found.values():
+            if readings.get("unit", "").upper() != "WH":
+                raise ValueError(f"SolarEdge {metric} was not in watt-hours")
+            by_hour = {}
+            for pt in readings["values"]:
+                dt = datetime.fromisoformat(pt["timestamp"].replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    raise ValueError("SolarEdge returned a timestamp without a time zone")
+                dt = dt.astimezone(UTC)
+                if not start <= dt < end:
+                    continue
+                if dt not in expected or dt in by_hour:
+                    raise ValueError(f"SolarEdge returned repeated or unaligned hours in {metric}")
+                value = pt.get("value")
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                    raise ValueError(f"SolarEdge returned an invalid or missing watt-hour value in {metric}")
+                by_hour[dt] = value
+            if set(by_hour) != expected:
+                raise ValueError(f"SolarEdge provided {len(by_hour)} of {len(expected)} hours in {metric}; cache not replaced")
+            for dt, value in by_hour.items():
+                totals[dt] += value
+        rows.extend((dt, kind, totals[dt]) for dt in sorted(totals))
     return rows
 
 
@@ -174,13 +216,14 @@ def main():
     opts = args.parse_args()
     old = pd.read_pickle(opts.cache)
     start, end = bounds(old)
-    site, access_token = refresh()
+    # Limit a run to a few complete local days to stay within CI credential lifetime.
+    if start < end:
+        cap_day = start.astimezone(SITE_ZONE).date() + 3 * DAY
+        end = min(end, datetime.combine(cap_day, datetime.min.time(), SITE_ZONE).astimezone(UTC))
+    site, access_token, selected = refresh()
     if start >= end:
         print("SolarEdge: no additional complete days due.")
         return
-    selected = json.loads(os.getenv("SOLAREDGE_V2_METERS", "{}"))
-    if not isinstance(selected, dict) or any(k not in METRICS or not isinstance(v, str) for k, v in selected.items()):
-        raise ValueError("Invalid SolarEdge meter mapping")
     rows = []
     cur = start
     while cur < end:

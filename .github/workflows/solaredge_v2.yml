@@ -23,19 +23,18 @@ jobs:
     env:
       SOLAREDGE_GCP_PROJECT: ${{ vars.SOLAREDGE_GCP_PROJECT }}
       SOLAREDGE_GCP_TOKEN_SECRET: ${{ vars.SOLAREDGE_GCP_TOKEN_SECRET }}
-      SOLAREDGE_V2_METERS: ${{ vars.SOLAREDGE_V2_METERS }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - run: python -m pip install 'pandas==3.1.2' 'numpy==2.5.5' requests
+      - run: python -m unittest discover -s tests -p test_solaredge_v2.py
       - uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ vars.SOLAREDGE_GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.SOLAREDGE_GCP_SERVICE_ACCOUNT }}
       - uses: google-github-actions/setup-gcloud@v2
-      - run: python -m pip install 'pandas==3.1.2' 'numpy==2.5.5' requests
-      - run: python -m unittest discover -s tests -p test_solaredge_v2.py
       - name: Validate and backfill SolarEdge V2
         env:
           SOLAREDGE_V2_CLIENT_ID: ${{ vars.SOLAREDGE_V2_CLIENT_ID }}
