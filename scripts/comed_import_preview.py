@@ -93,8 +93,9 @@ def imported(path):
                         raise ValueError("Duplicate column names in ComEd export")
                     names = names_seen
                 continue  # Ignore personal identifiers in the export preamble.
-            if len(row) != len(names):
-                raise ValueError("A ComEd row does not match the header")
+            # ComEd may omit trailing delimiters for empty optional fields.
+            if len(row) > len(names) or set(names[len(row):]) & set(REQUIRED):
+                raise ValueError("A ComEd row is missing required fields")
             yield parsed(dict(zip(names, row)))
         if names is None:
             raise ValueError("Didn't find a ComEd usage-and-cost header")
