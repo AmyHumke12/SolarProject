@@ -2,7 +2,11 @@ name: Daily Refresh
 
 on:
   schedule:
-    - cron: '0 13 * * *'
+    # Independent ComEd fallback if SolarEdge is delayed or unavailable.
+    - cron: '43 7 * * *'
+      timezone: 'America/Chicago'
+  repository_dispatch:
+    types: [solaredge-cache-published]
   workflow_dispatch:
   push:
     branches: [main]
@@ -23,6 +27,7 @@ concurrency:
 
 jobs:
   update-data:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:

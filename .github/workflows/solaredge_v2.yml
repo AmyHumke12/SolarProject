@@ -2,14 +2,16 @@ name: SolarEdge V2
 
 on:
   schedule:
-    - cron: '0 12 * * *'
+    - cron: '17 6 * * *'
+      timezone: 'America/Chicago'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: solar-edge-v2-cache
+  # Serialize writes to main with the dashboard publisher.
+  group: solar-refresh-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -42,6 +44,8 @@ jobs:
         run: python scripts/solaredge_v2.py --write
       - name: Publish validated SolarEdge cache only
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -49,4 +53,8 @@ jobs:
           if ! git diff --cached --quiet; then
             git commit -m "Refresh validated SolarEdge meter cache"
             git push origin HEAD:main
+            gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" \
+              -f event_type=solaredge-cache-published
+          else
+            echo 'SolarEdge cache unchanged; no dashboard refresh dispatched.'
           fi
