@@ -34,6 +34,9 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          # A queued run may have an older event SHA after another writer finishes.
+          ref: refs/heads/main
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
