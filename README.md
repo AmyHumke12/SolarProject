@@ -143,10 +143,24 @@ This is an **ongoing project** with several **incomplete or exploratory componen
 - Computing **net energy usage, excess credits, and cost per kWh**.
 
 ### **📊 Modeling & Forecasting**
-- Using a **tuned Random Forest** to predict future solar production. The refresh runner loads the frozen `models/solar_rf_tuned_2026.pkl.gz` artifact. The old model is retained for rollback and for reproducing the original notebook. The daily job reruns prediction; it does not retrain.
+- Using a **tuned Random Forest** to predict future solar production. The notebook model-loading cell selects the frozen `models/solar_rf_tuned_2026.pkl.gz` artifact for both interactive and scheduled runs. If the artifact is missing, the run stops rather than falling back to the old model. The previous artifact is retained for historical comparisons. The daily job reruns prediction; it does not retrain.
 - Extending historical trends to **forecast through 2034**.
 - For future dates beyond the weather archive, the notebook uses each weather field's historical median for the same month, day, and hour, with an overall median fallback when that combination is missing. It calculates solar geometry for the date and does not pull a live weather forecast for this step.
 - A future short-range forecast could refresh the input data and predictions without retraining the model each day. That would be a separate experiment, evaluated with historical forecasts available at the time, not hindsight weather.
+
+#### Run locally without publishing
+
+Use a disposable checkout: the notebook writes the dashboard CSV and intermediate files into that folder. From the repository root on a Bash shell with Python 3.12 and an activated virtual environment:
+
+```bash
+bash setup.sh
+export SOLAR_USE_CACHED_INPUTS=1
+# Optional: use a locally saved ComEd workbook instead of reading from Drive.
+# export SOLAR_ELECTRICITY_XLSX=/absolute/path/to/electricity-fixture.xlsx
+python scripts/update_data.py
+```
+
+The command writes and checks a **local** CSV. It does not push to GitHub, upload to Drive, or republish Tableau. Inspect the last verified actual-cost date in the output. To use Jupyter instead, start it in the same repository root and run through the cell tagged `solar-dashboard-export`. Keep `SOLAR_USE_CACHED_INPUTS=1` to skip the notebook's SolarEdge fetch; the ComEd override does not disable weather requests. The model choice and predictions are independent of the estimated-rate simulation, which can still vary between runs.
 
 #### Model comparisons (December 2026)
 
