@@ -9,8 +9,6 @@ from nbconvert.preprocessors import ExecutePreprocessor
 ROOT = Path(__file__).resolve().parents[1]
 NOTEBOOK = ROOT / "BI_Solar_Production_Prediction.ipynb"
 CSV = ROOT / "bi_solar_dashboard_final_csv.csv"
-TUNED_MODEL = ROOT / "models" / "solar_rf_tuned_2026.pkl.gz"
-LEGACY_LOAD = 'loaded_model = pd.read_pickle("first_rf_model_no_corrected_estimate.pkl")'
 
 
 def header(path):
@@ -28,13 +26,6 @@ def main():
     if len(end_cells) != 1:
         raise RuntimeError("Missing or ambiguous dashboard export cell")
     workbook.cells = workbook.cells[:end_cells[0] + 1]
-    # Keep the original notebook and legacy artifact available for reproduction.
-    # In production replace exactly one reviewed loader; fail closed if it drifts.
-    loaders = [cell for cell in workbook.cells if cell.cell_type == 'code'
-               and cell.source.strip() == LEGACY_LOAD]
-    if len(loaders) != 1 or not TUNED_MODEL.is_file():
-        raise RuntimeError('Expected one model loader and the frozen tuned artifact')
-    loaders[0].source = f'loaded_model = pd.read_pickle({str(TUNED_MODEL)!r})'
     previous = CSV.stat().st_mtime_ns
     try:
         ExecutePreprocessor(timeout=600, kernel_name="python3").preprocess(
