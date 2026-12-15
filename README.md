@@ -1,4 +1,26 @@
-# **Solar Production Analysis & Prediction**
+# Solar Production Forecasting & Dashboard
+
+I built a pipeline that turns hourly rooftop solar readings and utility data into a production forecast and a Tableau dashboard. The project started with a practical question: **What is my solar system actually producing and saving, and how far can the data take me in forecasting it?**
+
+**Result:** Retraining on a longer history and tuning the Random Forest lowered average daylight hourly error from **1.95 to 1.69 kWh** (about **14%**) and monthly error from **388 to 272 kWh** (about **30%**) versus the previous production model. I tuned on earlier periods and compared the candidates on the same measured hours from January through November 2026. These are retrospective results, not a claim about live weather-forecast accuracy.
+
+[Live Tableau dashboard](https://public.tableau.com/views/SolarDashboardAll/Prediction) · [Model comparison and evaluation](#model-comparisons-december-2026) · [Pipeline and troubleshooting guide](#start-here-what-moves-where)
+
+[![Historical actual and predicted solar production and forecast errors, shown in Tableau](docs/solar-dashboard-preview.jpg)](https://public.tableau.com/views/SolarDashboardAll/Prediction)
+
+*Historical production chart from the public dashboard. The evaluation table below reports the newer backtest.*
+
+### Try a short backtest
+
+From the repository root, run this with Python 3.10 or newer:
+
+```bash
+python examples/backtest.py
+```
+
+The example fits a small irradiance model on earlier **synthetic** readings, compares it with a same-hour-last-year baseline, and scores both on identical held-out hours. It needs no accounts, credentials, downloads, or third-party packages and does not run the production model. [Read the example](examples/backtest.py) or [see the test cases](tests/test_example_backtest.py).
+
+## Operating guide
 
 [Check today’s refresh](#how-to-tell-if-it-worked) · [Troubleshoot](#troubleshooting-find-the-first-step-that-did-not-happen) · [Find a file](#file-map-what-to-open) · [Project background](#about-the-project)
 
