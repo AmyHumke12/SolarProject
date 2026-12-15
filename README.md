@@ -104,9 +104,9 @@ This project has two main goals:
 
 ## **Work in Progress**
 This is an **ongoing project** with several **incomplete or exploratory components**:
-- I initially **collected weather data**, which I haven't used yet. It may be useful in the future, so I haven't removed it.
+- The live model uses irradiance. Other archived weather fields, such as cloud cover and snow, are not direct model inputs.
 - The notebooks **could be cleaned up**—there's some unnecessary processing left in place.
-- The **current model is a Random Forest**, which was the **first "good enough" model** I found. Improvements will come later, but for now, my focus is **pushing the main branch to production** before refining it on a dev branch.
+- The original Random Forest remains live. Retraining, tuning, and the XGBoost comparison are isolated on experiment branches.
 
 ---
 
@@ -119,7 +119,7 @@ This is an **ongoing project** with several **incomplete or exploratory componen
 
 - **Weather & Environmental Data**  
   - Pulled from **Open-Meteo** (temperature, cloud cover, wind speed, irradiance).  
-  - **Currently not used but retained for future model refinement.**  
+  - The model uses global tilted irradiance (sunlight on the plane of the panels). The other archived weather fields are not direct inputs.  
 
 - **General Solar Production Estimates**  
   - Includes **regional solar production trends** from additional data sources.  
@@ -145,6 +145,21 @@ This is an **ongoing project** with several **incomplete or exploratory componen
 ### **📊 Modeling & Forecasting**
 - Using **Random Forest** to predict future solar production.
 - Extending historical trends to **forecast through 2034**.
+- For future dates beyond the weather archive, the notebook uses each weather field's historical median for the same month, day, and hour, with an overall median fallback when that combination is missing. It calculates solar geometry for the date and does not pull a live weather forecast for this step.
+- A future short-range forecast could refresh the input data and predictions without retraining the model each day. That would be a separate experiment, evaluated with historical forecasts available at the time, not hindsight weather.
+
+#### Model comparisons (December 2026, not deployed)
+
+| Model | Daylight hourly MAE | Monthly MAE |
+|---|---:|---:|
+| Current production model | 1.95 kWh | 388 kWh |
+| [Full-history Random Forest, untuned](https://github.com/AmyHumke12/SolarProject/blob/experiments/solar-full-history-retrain/docs/solar-full-history-retrain.md) | 1.86 kWh | 283 kWh |
+| [Tuned Random Forest](https://github.com/AmyHumke12/SolarProject/blob/experiments/solar-rf-tuning/docs/solar-model-comparison.md) | **1.69 kWh** | **272 kWh** |
+| [XGBoost](https://github.com/AmyHumke12/SolarProject/blob/experiments/solar-xgboost/docs/solar-model-comparison.md) | 1.71 kWh | 276 kWh |
+
+Lower MAE is better. Candidate models used the same nine inputs. The two tuning experiments selected settings on rolling 2025 folds, then compared final fits trained through 2025 on the same January–November 2026 measured hours. March is excluded from monthly scores because one day was missing. The tuned forest leads this retrospective comparison; compare fixed settings on newly arriving readings before replacing the live model. The comparison does not establish live weather forecast accuracy.
+
+The untuned model also has a separate [staged credit-ledger comparison](https://github.com/AmyHumke12/SolarProject/blob/experiments/solar-full-history-retrain/docs/solar-credit-staging.md), which is not the basis for ranking production models.
 
 ### **📈 Dashboard Integration**
 - Generating **summaries & visualizations** for tracking system performance.
