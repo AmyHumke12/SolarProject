@@ -106,7 +106,7 @@ This project has two main goals:
 This is an **ongoing project** with several **incomplete or exploratory components**:
 - The live model uses irradiance. Other archived weather fields, such as cloud cover and snow, are not direct model inputs.
 - The notebooks **could be cleaned up**—there's some unnecessary processing left in place.
-- The original Random Forest remains live. Retraining, tuning, and the XGBoost comparison are isolated on experiment branches.
+- The tuned Random Forest went live on December 15, 2026. Experiment branches retain the reproducible comparisons.
 
 ---
 
@@ -143,21 +143,21 @@ This is an **ongoing project** with several **incomplete or exploratory componen
 - Computing **net energy usage, excess credits, and cost per kWh**.
 
 ### **📊 Modeling & Forecasting**
-- Using **Random Forest** to predict future solar production.
+- Using a **tuned Random Forest** to predict future solar production. The refresh runner loads the frozen `models/solar_rf_tuned_2026.pkl.gz` artifact. The old model is retained for rollback and for reproducing the original notebook. The daily job reruns prediction; it does not retrain.
 - Extending historical trends to **forecast through 2034**.
 - For future dates beyond the weather archive, the notebook uses each weather field's historical median for the same month, day, and hour, with an overall median fallback when that combination is missing. It calculates solar geometry for the date and does not pull a live weather forecast for this step.
 - A future short-range forecast could refresh the input data and predictions without retraining the model each day. That would be a separate experiment, evaluated with historical forecasts available at the time, not hindsight weather.
 
-#### Model comparisons (December 2026, not deployed)
+#### Model comparisons (December 2026)
 
 | Model | Daylight hourly MAE | Monthly MAE |
 |---|---:|---:|
-| Current production model | 1.95 kWh | 388 kWh |
+| Previous production model | 1.95 kWh | 388 kWh |
 | [Full-history Random Forest, untuned](https://github.com/AmyHumke12/SolarProject/blob/experiments/solar-full-history-retrain/docs/solar-full-history-retrain.md) | 1.86 kWh | 283 kWh |
 | [Tuned Random Forest](https://github.com/AmyHumke12/SolarProject/blob/experiments/solar-rf-tuning/docs/solar-model-comparison.md) | **1.69 kWh** | **272 kWh** |
 | [XGBoost](https://github.com/AmyHumke12/SolarProject/blob/experiments/solar-xgboost/docs/solar-model-comparison.md) | 1.71 kWh | 276 kWh |
 
-Lower MAE is better. Candidate models used the same nine inputs. The two tuning experiments selected settings on rolling 2025 folds, then compared final fits trained through 2025 on the same January–November 2026 measured hours. March is excluded from monthly scores because one day was missing. The tuned forest leads this retrospective comparison; compare fixed settings on newly arriving readings before replacing the live model. The comparison does not establish live weather forecast accuracy.
+Lower MAE is better. Candidate models used the same nine inputs. The two tuning experiments selected settings on rolling 2025 folds, then compared final fits trained through 2025 on the same January–November 2026 measured hours. March is excluded from monthly scores because one day was missing. The tuned forest led this retrospective comparison and is now used for the daily refresh. Check its fixed settings against newly arriving readings. The comparison does not establish live weather forecast accuracy.
 
 The untuned model also has a separate [staged credit-ledger comparison](https://github.com/AmyHumke12/SolarProject/blob/experiments/solar-full-history-retrain/docs/solar-credit-staging.md), which is not the basis for ranking production models.
 
