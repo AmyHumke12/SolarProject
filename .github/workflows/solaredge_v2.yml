@@ -4,19 +4,89 @@ on:
   schedule:
     - cron: '17 6 * * *'
       timezone: 'America/Chicago'
+    - cron: '9 8 * * *'
+      timezone: 'America/Chicago'
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  # Serialize writes to main with the dashboard publisher.
-  group: solar-refresh-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  fetch-solaredge:
+  check-trigger:
     if: github.ref == 'refs/heads/main' && vars.SOLAREDGE_V2_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      should_fetch: ${{ steps.check.outputs.should_fetch }}
+    steps:
+      - name: Check for a missed SolarEdge run
+        id: check
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          import json
+          import os
+          import subprocess
+          from datetime import datetime, timezone
+          from zoneinfo import ZoneInfo
+
+          def as_time(value):
+              return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+          def has_run(payload, current, midnight):
+              runs = payload["workflow_runs"]
+              if not isinstance(runs, list) or not isinstance(payload["total_count"], int):
+                  raise ValueError("Invalid GitHub run history")
+              if len(runs) != payload["total_count"] or len(runs) > 100:
+                  raise ValueError("Incomplete GitHub run history")
+              return any(
+                  run["id"] != current
+                  and run["event"] in {"schedule", "workflow_dispatch"}
+                  and as_time(run["created_at"]) >= midnight
+                  for run in runs
+              )
+
+          def should_fetch(event, schedule, now, current, read_runs):
+              if event == "workflow_dispatch" or (event == "schedule" and schedule == "17 6 * * *"):
+                  return True, "Primary or manually requested run."
+              if event != "schedule" or schedule != "9 8 * * *":
+                  raise ValueError("Unrecognized SolarEdge event")
+              if (now.hour, now.minute) < (8, 9):
+                  return False, "Fallback arrived before its local run window."
+              midnight = now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+              if has_run(read_runs(midnight), current, midnight):
+                  return False, "Another SolarEdge run already exists today."
+              return True, "No other SolarEdge run exists today; starting one catch-up."
+
+          def read_runs(midnight):
+              cutoff = midnight.strftime("%Y-%m-%dT%H:%M:%SZ")
+              result = subprocess.run([
+                  "gh", "api", "--method", "GET",
+                  f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/workflows/solaredge_v2.yml/runs",
+                  "-f", "branch=main", "-f", f"created=>={cutoff}", "-F", "per_page=100",
+              ], check=True, capture_output=True, text=True)
+              return json.loads(result.stdout)
+
+          if __name__ == "__main__":
+              run, reason = should_fetch(
+                  os.environ["GITHUB_EVENT_NAME"], os.environ.get("SCHEDULE", ""),
+                  datetime.now(ZoneInfo("America/Chicago")), int(os.environ["GITHUB_RUN_ID"]), read_runs,
+              )
+              print(reason)
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  output.write(f"should_fetch={str(run).lower()}\n")
+
+  fetch-solaredge:
+    needs: check-trigger
+    if: needs.check-trigger.outputs.should_fetch == 'true'
+    # Avoid entering the shared write queue for a no-op fallback check.
+    concurrency:
+      group: solar-refresh-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
