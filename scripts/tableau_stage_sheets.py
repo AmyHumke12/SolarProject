@@ -13,8 +13,8 @@ from pathlib import Path
 
 SHEET_TITLE = "Solar Tableau Full Feed - Private Staging"
 TAB_TITLE = "dashboard_data"
-DATE_FIELDS = {"date", "last_day_month", "Billing_Year_Start", "Billing_Month_Start"}
-DATETIME_FIELDS = {"date_timestamp", "Solaredge_Update_Date", "Billing_Month_End"}
+DATE_FIELDS = {"date", "Billing_Year_Start", "Billing_Month_Start"}
+DATETIME_FIELDS = {"date_timestamp", "last_day_month", "Solaredge_Update_Date", "Billing_Month_End"}
 TEXT_FIELDS = {"YearMonth", "Billing_Month", "month", "Consumption_Status",
                "Estimated_Consumption_Label", "Estimated_Production_Label",
                "Cost_Label", "Data_Type_Label", "Billing_YearMonth"}
