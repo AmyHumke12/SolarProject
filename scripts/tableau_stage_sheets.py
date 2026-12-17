@@ -152,13 +152,23 @@ def main():
         return
     from google.oauth2 import service_account
     from googleapiclient.discovery import build
+    from googleapiclient.errors import HttpError
 
     creds = service_account.Credentials.from_service_account_info(
         json.loads(os.environ["GDRIVE_SERVICE_ACCOUNT_JSON"]),
         scopes=["https://www.googleapis.com/auth/spreadsheets"],
     )
     api = build("sheets", "v4", credentials=creds).spreadsheets()
-    write_sheet(api, os.environ["TABLEAU_STAGING_SPREADSHEET_ID"], rows)
+    target = os.environ.get('TABLEAU_STAGING_SPREADSHEET_ID')
+    if not target:
+        raise SystemExit('Missing dedicated private Sheet secret; no data written.')
+    try:
+        write_sheet(api, target, rows)
+    except HttpError as exc:
+        reason = {403: 'check Sheet editor access and Sheets API enablement',
+                  404: 'check private Sheet ID and service account access',
+                  429: 'Google Sheets quota exceeded; retry after the quota resets'}.get(exc.resp.status, 'do not point Tableau at an unverified Sheet')
+        raise SystemExit(f'Sheets update failed (HTTP {exc.resp.status}); {reason}.') from None
 
 
 if __name__ == "__main__":
