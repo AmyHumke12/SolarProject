@@ -138,6 +138,31 @@ def write_sheet(api, spreadsheet_id, rows):
     print(f"Private staging feed verified: {height-1:,} rows x {width} columns; header and 3 data rows read back.")
 
 
+
+def explain_http_failure(exc):
+    """Surface only allowlisted Google reasons in public Actions logs."""
+    try:
+        payload = json.loads(exc.content).get("error", {})
+        reasons = {
+            item.get("reason")
+            for field in ("errors", "details")
+            for item in payload.get(field, [])
+            if isinstance(item, dict) and isinstance(item.get("reason"), str)
+        }
+    except (AttributeError, TypeError, ValueError):
+        reasons = set()
+    if reasons & {"SERVICE_DISABLED", "accessNotConfigured"}:
+        return "Sheets API is disabled in the service account project"
+    if reasons & {"ACCESS_TOKEN_SCOPE_INSUFFICIENT", "insufficientPermissions"}:
+        return "the OAuth token lacks the required Sheets scope"
+    if reasons & {"IAM_PERMISSION_DENIED", "insufficientFilePermissions"}:
+        return "the service account does not have the required Sheet permission"
+    return {403: "check Sheet editor access and Sheets API enablement",
+            404: "check private Sheet ID and service account access",
+            429: "Google Sheets quota exceeded; retry after the quota resets"}.get(
+                exc.resp.status, "do not point Tableau at an unverified Sheet")
+
+
 def main():
     import subprocess
     import sys
@@ -165,10 +190,7 @@ def main():
     try:
         write_sheet(api, target, rows)
     except HttpError as exc:
-        reason = {403: 'check Sheet editor access and Sheets API enablement',
-                  404: 'check private Sheet ID and service account access',
-                  429: 'Google Sheets quota exceeded; retry after the quota resets'}.get(exc.resp.status, 'do not point Tableau at an unverified Sheet')
-        raise SystemExit(f'Sheets update failed (HTTP {exc.resp.status}); {reason}.') from None
+        raise SystemExit(f'Sheets update failed (HTTP {exc.resp.status}); {explain_http_failure(exc)}.') from None
 
 
 if __name__ == "__main__":
