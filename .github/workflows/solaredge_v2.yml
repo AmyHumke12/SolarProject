@@ -7,6 +7,9 @@ on:
     - cron: '9 8 * * *'
       timezone: 'America/Chicago'
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/solar-refresh-request.txt']
 
 permissions:
   contents: read
@@ -18,6 +21,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
+      contents: read
     outputs:
       should_fetch: ${{ steps.check.outputs.should_fetch }}
     steps:
@@ -28,6 +32,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SCHEDULE: ${{ github.event.schedule }}
         run: |
+          import base64
           import json
           import os
           import subprocess
@@ -37,7 +42,7 @@ jobs:
           def as_time(value):
               return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
-          def has_live_or_successful_fetch(payload, current, midnight, read_jobs):
+          def has_live_or_successful_fetch(payload, current, current_number, midnight, read_jobs):
               runs = payload["workflow_runs"]
               if not isinstance(runs, list) or not isinstance(payload["total_count"], int):
                   raise ValueError("Invalid GitHub run history")
@@ -46,27 +51,42 @@ jobs:
               for run in runs:
                   if (
                       run["id"] == current
-                      or run["event"] not in {"schedule", "workflow_dispatch"}
+                      or run["event"] not in {"schedule", "workflow_dispatch", "push"}
                       or as_time(run["created_at"]) < midnight
                   ):
                       continue
-                  if run["status"] in {"queued", "in_progress", "requested", "waiting", "pending"}:
-                      return True
-                  if run["status"] == "completed" and run["conclusion"] == "success":
-                      jobs = read_jobs(run["id"], run["run_attempt"])["jobs"]
-                      if any(job["name"] == "fetch-solaredge" and job["conclusion"] == "success" for job in jobs):
+                  successful = run["status"] == "completed" and run["conclusion"] == "success"
+                  older_active = run["run_number"] < current_number and run["status"] in {
+                      "queued", "in_progress", "requested", "waiting", "pending"
+                  }
+                  if not successful and not older_active:
+                      continue
+                  for job in read_jobs(run["id"], run["run_attempt"])["jobs"]:
+                      if job["name"] != "fetch-solaredge":
+                          continue
+                      if successful and job["conclusion"] == "success":
+                          return True
+                      # Only an older actual fetch can own precedence. Concurrent
+                      # check-trigger jobs and skipped fetches cannot veto each other.
+                      if older_active and job["status"] in {
+                          "queued", "in_progress", "requested", "waiting", "pending"
+                      }:
                           return True
               return False
 
-          def should_fetch(event, schedule, now, current, read_runs, read_jobs):
+          def should_fetch(event, schedule, now, current, current_number, read_runs, read_jobs, read_marker):
               if event == "workflow_dispatch" or (event == "schedule" and schedule == "17 6 * * *"):
                   return True, "Primary or manually requested run."
-              if event != "schedule" or schedule != "9 8 * * *":
+              if event == "push":
+                  if read_marker() != now.date().isoformat():
+                      return False, "Watchdog request does not match the current Central date."
+              elif event == "schedule" and schedule == "9 8 * * *":
+                  if (now.hour, now.minute) < (8, 9):
+                      return False, "Fallback arrived before its local run window."
+              else:
                   raise ValueError("Unrecognized SolarEdge event")
-              if (now.hour, now.minute) < (8, 9):
-                  return False, "Fallback arrived before its local run window."
               midnight = now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
-              if has_live_or_successful_fetch(read_runs(midnight), current, midnight, read_jobs):
+              if has_live_or_successful_fetch(read_runs(midnight), current, current_number, midnight, read_jobs):
                   return False, "SolarEdge already fetched successfully or another run is in progress."
               return True, "No successful or active SolarEdge fetch exists today; starting catch-up."
 
@@ -86,10 +106,22 @@ jobs:
               ], check=True, capture_output=True, text=True)
               return json.loads(result.stdout)
 
+          def read_marker():
+              result = subprocess.run([
+                  "gh", "api", "--method", "GET",
+                  f"repos/{os.environ['GITHUB_REPOSITORY']}/contents/.github/solar-refresh-request.txt",
+                  "-f", f"ref={os.environ['GITHUB_SHA']}",
+              ], check=True, capture_output=True, text=True)
+              payload = json.loads(result.stdout)
+              if payload["encoding"] != "base64" or payload["size"] > 12:
+                  raise ValueError("Invalid SolarEdge watchdog request")
+              return base64.b64decode(payload["content"]).decode("ascii").strip()
+
           if __name__ == "__main__":
               run, reason = should_fetch(
                   os.environ["GITHUB_EVENT_NAME"], os.environ.get("SCHEDULE", ""),
-                  datetime.now(ZoneInfo("America/Chicago")), int(os.environ["GITHUB_RUN_ID"]), read_runs, read_jobs,
+                  datetime.now(ZoneInfo("America/Chicago")), int(os.environ["GITHUB_RUN_ID"]),
+                  int(os.environ["GITHUB_RUN_NUMBER"]), read_runs, read_jobs, read_marker,
               )
               print(reason)
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
