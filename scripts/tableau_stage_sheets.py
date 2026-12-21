@@ -6,6 +6,8 @@ A Sheets refresh should not be started while this multi-request writer runs.
 import csv
 import io
 import zipfile
+import re
+import xml.etree.ElementTree as ET
 import json
 import math
 import os
@@ -17,6 +19,8 @@ SHEET_TITLE = "Solar Tableau Full Feed - Private Staging"
 TAB_TITLE = "dashboard_data"
 LOOKUP = "billing_lookup"
 KEY = "Billing_Month_Start"
+# Explicitly format these fields so Tableau does not infer text or whole numbers.
+DECIMAL_FIELDS = {"Unified_Net_Usage", "Estimated_Remaining_Balance"}
 LOOKUP_FIELDS = (KEY, "Billing_Year", "Billing_Year_Start", "Billing_Month_End",
                  "Billing_Month", "Billing_Month_Num", "Solaredge_Update_Date")
 FACT_FIELDS = ("date_timestamp", "is_daylight", "predicted_value", "COST", KEY,
@@ -93,6 +97,11 @@ def compact(rows):
     calendar = [list(LOOKUP_FIELDS)] + [list(lookup[k]) for k in sorted(lookup)]
     if sum(len(tab)*len(tab[0]) for tab in (facts, calendar)) > CELL_LIMIT:
         raise ValueError("Compact staging workbook exceeds cell limit")
+    for field in DECIMAL_FIELDS:
+        index = FACT_FIELDS.index(field)
+        if not any(isinstance(row[index], (int, float)) and row[index] != 0
+                   and row[index] != math.trunc(row[index]) for row in facts[1:]):
+            raise ValueError(f"Missing nonzero fractional inputs for {field}; no Sheet changes made")
     return facts, calendar
 
 
@@ -115,7 +124,12 @@ def same(expected, observed):
 
 
 def verify(values, spreadsheet_id, rows, tab_title):
-    probes = sorted({1, 2, len(rows)//2, len(rows)})
+    probes = {1, 2, len(rows)//2, len(rows)}
+    for field in DECIMAL_FIELDS & set(rows[0]):
+        index = rows[0].index(field)
+        probes.add(next(i for i, row in enumerate(rows[1:], start=2)
+                        if isinstance(row[index], (int, float)) and row[index] != math.trunc(row[index])))
+    probes = sorted(probes)
     ranges = [f"'{tab_title}'!A{i}:{col_name(len(rows[0]))}{i}" for i in probes]
     result = values.batchGet(spreadsheetId=spreadsheet_id, ranges=ranges,
                              valueRenderOption="UNFORMATTED_VALUE",
@@ -153,12 +167,12 @@ def write_sheet(api, spreadsheet_id, rows, prop):
         reqs.append({"updateSheetProperties": {"properties": {"sheetId": sheet_id, "gridProperties":
                      {"rowCount": height, "columnCount": width}}, "fields": "gridProperties(rowCount,columnCount)"}})
     for index, name in enumerate(rows[0]):
-        kind = "DATE" if name in DATE_FIELDS | {"last_day_month"} else "DATE_TIME" if name in DATETIME_FIELDS else None
+        kind = "DATE" if name in DATE_FIELDS | {"last_day_month"} else "DATE_TIME" if name in DATETIME_FIELDS else "NUMBER" if name in DECIMAL_FIELDS else None
         if kind:
             reqs.append({"repeatCell": {"range": {"sheetId": sheet_id, "startRowIndex": 1,
                          "endRowIndex": height, "startColumnIndex": index, "endColumnIndex": index+1},
                          "cell": {"userEnteredFormat": {"numberFormat": {"type": kind,
-                                  "pattern": "yyyy-mm-dd" if kind == "DATE" else "yyyy-mm-dd hh:mm:ss"}}},
+                                  "pattern": {"DATE": "yyyy-mm-dd", "DATE_TIME": "yyyy-mm-dd hh:mm:ss", "NUMBER": "0.000000000000"}[kind]}}},
                          "fields": "userEnteredFormat.numberFormat"}})
     if reqs:
         api.batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": reqs}).execute()
@@ -175,6 +189,36 @@ def write_sheet(api, spreadsheet_id, rows, prop):
     verify(values, spreadsheet_id, rows, tab_title)
     print(f"Private staging feed verified: {height-1:,} rows x {width} columns; header and 3 data rows read back.")
 
+
+
+def verify_numeric_export(book, facts):
+    names = {f: col_name(facts[0].index(f)+1) for f in DECIMAL_FIELDS}
+    want = {}
+    for f, col in names.items():
+        index = facts[0].index(f)
+        examples = [(n, row[index]) for n, row in enumerate(facts[1:], 2)
+                    if isinstance(row[index], (int, float)) and row[index] != math.trunc(row[index])]
+        for n, number in (examples[0], examples[len(examples)//2], examples[-1]):
+            want[f"{col}{n}"] = number
+    for entry in (n for n in book.namelist() if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n)):
+        ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+        observed = {}
+        with book.open(entry) as handle:
+            for _, el in ET.iterparse(handle, events=("end",)):
+                if el.tag == ns+"c":
+                    address = el.get("r")
+                    if address in want and el.get("t", "n") == "n":
+                        try:
+                            observed[address] = float(el.findtext(ns+"v"))
+                        except (ValueError, TypeError):
+                            pass
+                    el.clear()
+                elif el.tag == ns+"row":
+                    el.clear()
+        if len(observed) == len(want) and all(same(value, observed[key]) for key, value in want.items()):
+            print("Google export preserved fractional numeric probes for both corrected measures.")
+            return
+    raise RuntimeError("Google XLSX export did not preserve both measures as numeric values.")
 
 
 def explain_http_failure(exc):
@@ -245,6 +289,7 @@ def main():
             tabs = [name for name in book.namelist() if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")]
             if len(tabs) != 2:
                 raise RuntimeError("Compact export did not contain both tabs")
+            verify_numeric_export(book, facts)
         print(f"Google Drive XLSX export passed: {len(content):,} bytes, both tabs present.")
     except HttpError as exc:
         try:
