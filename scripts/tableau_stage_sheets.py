@@ -4,6 +4,8 @@ Run as a standalone staging job. It never touches the production Drive CSV.
 A Sheets refresh should not be started while this multi-request writer runs.
 """
 import csv
+import io
+import zipfile
 import json
 import math
 import os
@@ -13,6 +15,15 @@ from pathlib import Path
 
 SHEET_TITLE = "Solar Tableau Full Feed - Private Staging"
 TAB_TITLE = "dashboard_data"
+LOOKUP = "billing_lookup"
+KEY = "Billing_Month_Start"
+LOOKUP_FIELDS = (KEY, "Billing_Year", "Billing_Year_Start", "Billing_Month_End",
+                 "Billing_Month", "Billing_Month_Num", "Solaredge_Update_Date")
+FACT_FIELDS = ("date_timestamp", "is_daylight", "predicted_value", "COST", KEY,
+               "Cost_Label", "Second_Pass_Month_End_Excess_Credits_Cumulative_Final",
+               "Row_Level_Savings", "Row_Level_Payout", "Unified_Production",
+               "Unified_Consumption", "Unified_Net_Usage", "Data_Type_Label",
+               "Estimated_Remaining_Balance", "Actual_Remaining_Balance")
 DATE_FIELDS = {"date", "Billing_Year_Start"}
 DATETIME_FIELDS = {"date_timestamp", "last_day_month", "Solaredge_Update_Date", "Billing_Month_Start", "Billing_Month_End"}
 TEXT_FIELDS = {"YearMonth", "Billing_Month", "month", "Consumption_Status",
@@ -66,6 +77,25 @@ def read_csv(path, valid_header):
     return rows
 
 
+def compact(rows):
+    header = rows[0]
+    by_name = {name: index for index, name in enumerate(header)}
+    facts = [list(FACT_FIELDS)]
+    lookup = {}
+    for row in rows[1:]:
+        fact = [row[by_name[k]] for k in FACT_FIELDS]
+        dim = tuple(row[by_name[k]] for k in LOOKUP_FIELDS)
+        if dim[0] == "" or fact[0] == "" or row[by_name["date"]] != math.floor(fact[0]):
+            raise ValueError("Missing key or date does not equal the hour's calendar date")
+        if lookup.setdefault(dim[0], dim) != dim:
+            raise ValueError("Billing lookup varies within one period")
+        facts.append(fact)
+    calendar = [list(LOOKUP_FIELDS)] + [list(lookup[k]) for k in sorted(lookup)]
+    if sum(len(tab)*len(tab[0]) for tab in (facts, calendar)) > CELL_LIMIT:
+        raise ValueError("Compact staging workbook exceeds cell limit")
+    return facts, calendar
+
+
 def col_name(index):
     output = ""
     while index:
@@ -84,9 +114,9 @@ def same(expected, observed):
     return normalize(expected) == normalize(observed)
 
 
-def verify(values, spreadsheet_id, rows):
+def verify(values, spreadsheet_id, rows, tab_title):
     probes = sorted({1, 2, len(rows)//2, len(rows)})
-    ranges = [f"'{TAB_TITLE}'!A{i}:{col_name(len(rows[0]))}{i}" for i in probes]
+    ranges = [f"'{tab_title}'!A{i}:{col_name(len(rows[0]))}{i}" for i in probes]
     result = values.batchGet(spreadsheetId=spreadsheet_id, ranges=ranges,
                              valueRenderOption="UNFORMATTED_VALUE",
                              dateTimeRenderOption="SERIAL_NUMBER").execute()
@@ -99,14 +129,22 @@ def verify(values, spreadsheet_id, rows):
             raise RuntimeError(f"Read-back differed on row {i}")
 
 
-def write_sheet(api, spreadsheet_id, rows):
+def prepare_tabs(api, spreadsheet_id):
     meta = api.get(spreadsheetId=spreadsheet_id,
-                   fields="properties(title,timeZone),sheets(properties(sheetId,title,gridProperties))").execute()
-    if meta["properties"]["title"] != SHEET_TITLE or len(meta["sheets"]) != 1:
-        raise RuntimeError("Target is not the dedicated single-tab staging workbook")
-    prop = meta["sheets"][0]["properties"]
-    if prop["title"] != TAB_TITLE:
-        raise RuntimeError("Target must use the dedicated dashboard_data tab")
+                   fields="properties(title),sheets(properties(sheetId,title,gridProperties))").execute()
+    props = {tab["properties"]["title"]: tab["properties"] for tab in meta["sheets"]}
+    if meta["properties"]["title"] != SHEET_TITLE or set(props) not in ({TAB_TITLE}, {TAB_TITLE, LOOKUP}):
+        raise RuntimeError("Target is not the dedicated staging workbook")
+    if LOOKUP not in props:
+        result = api.batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": [
+            {"addSheet": {"properties": {"title": LOOKUP, "gridProperties": {"rowCount": 200, "columnCount": 8}}}}
+        ]}).execute()
+        props[LOOKUP] = result["replies"][0]["addSheet"]["properties"]
+    return props
+
+
+def write_sheet(api, spreadsheet_id, rows, prop):
+    tab_title = prop["title"]
     height, width = len(rows), len(rows[0])
     sheet_id = prop["sheetId"]
     grid = prop["gridProperties"]
@@ -130,11 +168,11 @@ def write_sheet(api, spreadsheet_id, rows):
             time.sleep(1.1)  # Stay below the per-user write quota.
         subset = rows[start:start+ROWS_PER_REQUEST]
         result = values.update(spreadsheetId=spreadsheet_id,
-                               range=f"'{TAB_TITLE}'!A{start+1}:{col_name(width)}{start+len(subset)}",
+                               range=f"'{tab_title}'!A{start+1}:{col_name(width)}{start+len(subset)}",
                                valueInputOption="RAW", body={"values": subset}).execute(num_retries=5)
         if result.get("updatedRows") != len(subset):
             raise RuntimeError(f"Google Sheets did not report the expected rows starting at {start+1}")
-    verify(values, spreadsheet_id, rows)
+    verify(values, spreadsheet_id, rows, tab_title)
     print(f"Private staging feed verified: {height-1:,} rows x {width} columns; header and 3 data rows read back.")
 
 
@@ -172,6 +210,8 @@ def main():
                               capture_output=True).stdout.decode("utf-8-sig")
     known = next(csv.reader(baseline.splitlines(), strict=True))
     rows = read_csv(path, known)
+    facts, calendar = compact(rows)
+    print(f"Compact model: {len(facts)-1:,} hourly rows x {len(facts[0])} columns; {len(calendar)-1:,} billing periods.")
     if sys.argv[1:] == ['--validate-only']:
         print(f'Validated {len(rows)-1:,} data rows x {len(rows[0])} columns; no Sheet writes.')
         return
@@ -181,16 +221,39 @@ def main():
 
     creds = service_account.Credentials.from_service_account_info(
         json.loads(os.environ["GDRIVE_SERVICE_ACCOUNT_JSON"]),
-        scopes=["https://www.googleapis.com/auth/spreadsheets"],
+        scopes=["https://www.googleapis.com/auth/spreadsheets",
+                "https://www.googleapis.com/auth/drive.readonly"],
     )
     api = build("sheets", "v4", credentials=creds).spreadsheets()
     target = os.environ.get('TABLEAU_STAGING_SPREADSHEET_ID')
     if not target:
         raise SystemExit('Missing dedicated private Sheet secret; no data written.')
     try:
-        write_sheet(api, target, rows)
+        props = prepare_tabs(api, target)
+        write_sheet(api, target, facts, props[TAB_TITLE])
+        write_sheet(api, target, calendar, props[LOOKUP])
     except HttpError as exc:
         raise SystemExit(f'Sheets update failed (HTTP {exc.resp.status}); {explain_http_failure(exc)}.') from None
+
+    try:
+        drive = build("drive", "v3", credentials=creds)
+        content = drive.files().export(
+            fileId=target,
+            mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ).execute(num_retries=3)
+        with zipfile.ZipFile(io.BytesIO(content)) as book:
+            tabs = [name for name in book.namelist() if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")]
+            if len(tabs) != 2:
+                raise RuntimeError("Compact export did not contain both tabs")
+        print(f"Google Drive XLSX export passed: {len(content):,} bytes, both tabs present.")
+    except HttpError as exc:
+        try:
+            reasons = {e.get("reason") for e in json.loads(exc.content).get("error", {}).get("errors", [])}
+        except (TypeError, ValueError, AttributeError):
+            reasons = set()
+        if "exportSizeLimitExceeded" in reasons:
+            raise SystemExit("Google Drive rejected the compact workbook: export exceeds the converter limit.") from None
+        raise SystemExit(f"Compact workbook written, but Drive export failed (HTTP {exc.resp.status}).") from None
 
 
 if __name__ == "__main__":
