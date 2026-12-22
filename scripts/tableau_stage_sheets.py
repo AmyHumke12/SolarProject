@@ -102,6 +102,44 @@ def compact(rows):
         if not any(isinstance(row[index], (int, float)) and row[index] != 0
                    and row[index] != math.trunc(row[index]) for row in facts[1:]):
             raise ValueError(f"Missing nonzero fractional inputs for {field}; no Sheet changes made")
+    # Excel connector sample-based type detection can lose later fractional
+    # values if the leading historical balance rows are zero. Put real,
+    # unmodified examples with fractional values for *every* relevant
+    # measure at the front, then preserve the original order of other rows.
+    # Timestamp keys, values and exact join cardinality do not change.
+    inference_fields = ("Estimated_Remaining_Balance",
+                        "Second_Pass_Month_End_Excess_Credits_Cumulative_Final",
+                        "Row_Level_Payout", "predicted_value", "COST",
+                        "Row_Level_Savings", "Unified_Production",
+                        "Unified_Consumption", "Unified_Net_Usage",
+                        "Actual_Remaining_Balance")
+    indices = {f: FACT_FIELDS.index(f) for f in inference_fields}
+    def fractional(row, field):
+        value = row[indices[field]]
+        return isinstance(value, (int, float)) and abs(value - round(value)) > 1e-9
+    wanted = {f for f in inference_fields if any(fractional(row, f) for row in facts[1:])}
+    remaining = set(wanted)
+    first = []
+    # First choose a row containing an actual fractional balance, and favor
+    # rows that also demonstrate the most other decimal measures.
+    balance = "Estimated_Remaining_Balance"
+    if balance in remaining:
+        index = max((i for i, row in enumerate(facts[1:], 1) if fractional(row, balance)),
+                    key=lambda i: sum(fractional(facts[i], f) for f in remaining))
+        first.append(index)
+        remaining -= {f for f in remaining if fractional(facts[index], f)}
+    while remaining:
+        index = max(range(1, len(facts)), key=lambda i: sum(fractional(facts[i], f) for f in remaining))
+        covered = {f for f in remaining if fractional(facts[index], f)}
+        if not covered:
+            raise ValueError("Could not construct genuine numeric inference examples")
+        first.append(index)
+        remaining -= covered
+    first_set = set(first)
+    facts = [facts[0]] + [facts[i] for i in first] + [
+        row for i, row in enumerate(facts[1:], start=1) if i not in first_set
+    ]
+    print(f"Leading {len(first)} genuine observations cover fractions in {len(wanted)} measures; no rows added or removed.")
     return facts, calendar
 
 
