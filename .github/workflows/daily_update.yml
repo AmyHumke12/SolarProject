@@ -14,6 +14,7 @@ on:
       - '.github/workflows/daily_update.yml'
       - 'scripts/update_data.py'
       - 'scripts/gdrive_upload.py'
+      - 'scripts/tableau_stage_sheets.py'
       - 'BI_Solar_Production_Prediction.ipynb'
       - 'setup.sh'
       - 'requirements.txt'
@@ -29,7 +30,7 @@ jobs:
   update-data:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     permissions:
       contents: write
     steps:
@@ -74,3 +75,14 @@ jobs:
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
         run: python scripts/gdrive_upload.py
+
+      - name: Validate compact Tableau feed schema and cell budget
+        if: github.ref == 'refs/heads/main'
+        run: python scripts/tableau_stage_sheets.py --validate-only
+
+      - name: Refresh and verify the dedicated private Tableau Google Sheets feed
+        if: github.ref == 'refs/heads/main'
+        env:
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          TABLEAU_STAGING_SPREADSHEET_ID: ${{ secrets.TABLEAU_STAGING_SPREADSHEET_ID }}
+        run: python scripts/tableau_stage_sheets.py
